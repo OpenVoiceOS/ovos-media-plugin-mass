@@ -99,3 +99,13 @@ class TestLegacyEnd(unittest.TestCase):
         self.service.shutdown()
         self.assertEqual(watcher_threads(), [])
         self.assertEqual(self.started, [URI, None])
+
+    def test_no_start_within_timeout_gives_one_none(self):
+        self.service.start_timeout = 0.05
+        self.fake.holding = True
+        self.service.load_track(URI)
+        self.service.play()
+        self.assertTrue(self.ended.wait(2))
+        self.service._watcher.join(2)
+        self.assertFalse(self.service._watcher.is_alive())
+        self.assertEqual(self.started, [URI, None])

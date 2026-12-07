@@ -330,3 +330,114 @@ class TestExactValues(EventTest):
     def test_none_player_state_gives_no_uris(self):
         self.fake.state_none = True
         self.assertEqual(self.backend.supported_uris(), [])
+
+
+class TestNoReportUnderLock(EventTest):
+    """F10: no report and no HTTP command while the plugin lock is held."""
+
+    def tearDown(self):
+        # a deadlock must fail the test, not hang the run
+        for gate in [*getattr(self, "gates", []), self.fake.pause_gate]:
+            if gate:
+                gate.set()
+
+    def doCleanups(self):
+        shutdown = threading.Thread(target=super().doCleanups, daemon=True)
+        shutdown.start()
+        shutdown.join(5)
+        self.assertFalse(shutdown.is_alive(), "cleanup hangs: deadlock")
+
+    def test_late_start_stop_and_next_play_from_the_end(self):
+        """The host stops while the start is held; the player starts while
+        the stop command is in flight, so the template stops the late start
+        with a slow second stop; the watcher sees the stop applied and the
+        end opens the next play on the watcher thread."""
+        def reporter(event, **data):
+            self.rec(event, **data)
+            if event is PlaybackEvent.STOPPED:
+                self.backend.load_track(B)
+                self.backend.play()
+
+        self.backend.bind_event_reporter(reporter)
+        self.fake.holding = True
+        self.backend.load_track(A)
+        self.backend.play()
+        first_watcher = self.backend._watcher
+        first_stop, late_stop = threading.Event(), threading.Event()
+        self.gates = [first_stop, late_stop]
+        self.fake.stop_steps = [(False, first_stop), (True, late_stop)]
+        stopper = threading.Thread(target=self.backend.stop, daemon=True)
+        stopper.start()
+        while ("stop",) not in self.fake.calls:
+            stopper.join(0.005)
+        self.fake.holding = False  # the player starts during the stop
+        self.assertTrue(self.rec.wait(1), self.rec.events)  # STOPPED from the watcher
+        late = [t for t in threading.enumerate() if t.name == "MediaBackend-late-stop"]
+        # The server applies the first stop before the play of B arrives.
+        first_stop.set()
+        stopper.join(3)
+        late_stop.set()
+        for thread in [stopper, first_watcher, *late]:
+            thread.join(3)
+            self.assertFalse(thread.is_alive(), f"{thread.name} waits for ever")
+        self.assertTrue(self.rec.wait(2), self.rec.events)
+        self.assertEqual(self.rec.events, [(PlaybackEvent.STOPPED, A), (START, B)])
+
+    def test_blocked_reporter_does_not_block_stop(self):
+        release = threading.Event()
+
+        def reporter(event, **data):
+            self.rec(event, **data)
+            release.wait(3)
+
+        self.backend.bind_event_reporter(reporter)
+        self.backend.load_track(A)
+        self.backend.play()
+        self.assertTrue(self.rec.wait(1))  # the watcher is inside the report
+        stopper = threading.Thread(target=self.backend.stop, daemon=True)
+        stopper.start()
+        stopper.join(1)
+        alive = stopper.is_alive()
+        release.set()
+        self.assertFalse(alive, "stop() waits for the reporter")
+
+    def test_stop_returns_while_pause_command_in_flight(self):
+        self.start(A)
+        self.fake.pause_gate = threading.Event()
+        pauser = threading.Thread(target=self.backend.pause, daemon=True)
+        pauser.start()
+        while ("play_pause",) not in self.fake.calls:
+            pauser.join(0.005)
+        stopper = threading.Thread(target=self.backend.stop, daemon=True)
+        stopper.start()
+        stopper.join(1)
+        alive = stopper.is_alive()
+        self.fake.pause_gate.set()
+        pauser.join(2)
+        self.assertFalse(alive, "stop() waits for the pause command")
+
+
+class TestPendingState(EventTest):
+    """F9: the pending state covers only the first poll after a command."""
+
+    def test_outside_resume_after_own_pause(self):
+        self.start(A)
+        self.settle()
+        self.backend.poll_interval = 0.2
+        self.settle()
+        self.backend.pause()  # the server applies it at once
+        self.fake.state = "playing"  # the Music Assistant app resumes
+        self.backend.poll_interval = 0.01
+        self.assertTrue(self.rec.wait(2), self.rec.events)
+        self.assertEqual(self.rec.events, [(START, A), (PlaybackEvent.RESUMED, A)])
+        self.backend.pause()
+        self.assertEqual(self.fake.calls.count(("play_pause",)), 2)
+
+    def test_stale_first_poll_reports_nothing(self):
+        self.start(A)
+        self.fake.ignore_pause = True
+        self.backend.pause()
+        self.fake.wait_polls(1)  # the first poll still shows "playing"
+        self.fake.state = "paused"  # the server applies the pause late
+        self.fake.wait_polls(4)
+        self.assertEqual(self.rec.events, [(START, A)])

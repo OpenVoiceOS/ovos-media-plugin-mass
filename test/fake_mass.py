@@ -45,6 +45,11 @@ class FakeMass:
         self.queue_none = False  # get_active_queue returns None
         self.state_none = False  # get_player_state returns None
         self.refuse_stop = False  # player_command_stop raises
+        # One (apply_first, Event) per stop call: the call waits for the Event
+        # before or after it applies the stop.
+        self.stop_steps = []
+        self.pause_gate = None  # Event: queue_command_pause waits for it
+        self.ignore_pause = False  # queue_command_pause changes no state
         self.on_read = None  # called once, when the plugin reads "state" of a poll
 
     def get_player_state(self, player_id):
@@ -85,12 +90,21 @@ class FakeMass:
         self.calls.append(("stop",))
         if self.refuse_stop:
             raise ConnectionError("stop refused")
+        apply_first, gate = self.stop_steps.pop(0) if self.stop_steps else (True, None)
+        if gate and not apply_first:
+            gate.wait(5)
         with self.cond:
             self.state, self.audible, self.pending = "idle", None, None
+        if gate and apply_first:
+            gate.wait(5)
 
     def queue_command_pause(self, queue_id):
         # player_queues/play_pause toggles
         self.calls.append(("play_pause",))
+        if self.pause_gate:
+            self.pause_gate.wait(5)
+        if self.ignore_pause:
+            return
         with self.cond:
             self.state = {"playing": "paused", "paused": "playing"}.get(self.state, self.state)
 

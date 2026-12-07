@@ -1,4 +1,5 @@
 import threading
+import time
 
 from ovos_plugin_manager.templates.audio import AudioBackend
 from ovos_utils.log import LOG
@@ -17,6 +18,8 @@ class MAssAudioService(AudioBackend):
     poll thread per play calls the track start callback with ``None`` when
     the track ends.
     """
+
+    start_timeout = 30  # seconds that the player has to show "playing"
 
     def __init__(self, config, bus, name='mass'):
         super().__init__(config, bus, name)
@@ -73,8 +76,13 @@ class MAssAudioService(AudioBackend):
 
     def _watch(self, play: int) -> None:
         started = False  # the player showed "playing" in this play
+        deadline = time.monotonic() + self.start_timeout
         while not self._closed.wait(self.poll_interval):
             if play != self._play:
+                return
+            if not started and time.monotonic() > deadline:
+                LOG.error(f"the MAss player did not start within {self.start_timeout}s")
+                self._end_play(play)
                 return
             try:
                 seen = (self.api.get_player_state(self.player_id) or {}).get("state")
@@ -89,15 +97,19 @@ class MAssAudioService(AudioBackend):
                 seen == "playing" and duration > 0
                 and self.tracker.current_timestamp >= duration)
             if ended:
-                with self._lock:
-                    if play != self._play:
-                        return
-                    self._play += 1
-                    self._playing = False
-                self.tracker.stop()
-                if self._track_start_callback:
-                    self._track_start_callback(None)
+                self._end_play(play)
                 return
+
+    def _end_play(self, play: int) -> None:
+        """Call the track start callback with None once for ``play``."""
+        with self._lock:
+            if play != self._play:
+                return
+            self._play += 1
+            self._playing = False
+        self.tracker.stop()
+        if self._track_start_callback:
+            self._track_start_callback(None)
 
     def stop(self) -> bool:
         with self._lock:
