@@ -31,6 +31,18 @@ The watcher reports with no lock held, so the host can call a verb from an
 event. A `play()` of the host can therefore come between the check of the
 watcher and its report. Such a report names the uri of the earlier track.
 ovos-media drops an end or an error with the uri of an earlier track.
+A `TRACK_START`, `PAUSED` or `RESUMED` of the earlier track in that window
+reaches the host: ovos-media checks no uri for these events, and the
+template forwards a start after `load_track()` opened the next play.
+
+## Server delays
+
+A server that needs more than one poll interval to apply a pause or a
+resume of the plugin gives a false outside change and then its reverse,
+for example `TRACK_START`, `RESUMED`, `PAUSED`. When the host opens the
+next play while the stop command of the track before is still in flight,
+the server can apply the stop to the new play. That play then reports
+`ERROR` after `start_timeout`.
 
 ## Position
 
