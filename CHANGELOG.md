@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.0.0a1](https://github.com/OpenVoiceOS/ovos-media-plugin-mass/tree/1.0.0a1) (2026-12-07)
+
+[Full Changelog](https://github.com/OpenVoiceOS/ovos-media-plugin-mass/compare/0.1.1a2...1.0.0a1)
+
+**Breaking changes:**
+
+- feat!: port to MediaBackend v2 [\#13](https://github.com/OpenVoiceOS/ovos-media-plugin-mass/pull/13) ([openvoiceos-bot](https://github.com/openvoiceos-bot))
+
 ## [0.1.1a2](https://github.com/OpenVoiceOS/ovos-media-plugin-mass/tree/0.1.1a2) (2026-09-26)
 
 [Full Changelog](https://github.com/OpenVoiceOS/ovos-media-plugin-mass/compare/0.1.1a1...0.1.1a2)
