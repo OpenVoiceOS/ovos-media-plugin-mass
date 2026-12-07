@@ -63,7 +63,9 @@ calls the track start callback at once. A poll thread per play reads the
 player state. When the track ends, the thread calls the callback with
 `None` one time. The track ends when a poll after the first `playing`
 shows a state that is not `playing` or `paused`, or when a poll shows
-`playing` and the local clock reached the known duration. `stop()` sends the
+`playing` and the local clock reached the known duration. When no poll
+shows `playing` within `start_timeout` (30 seconds), the thread also calls
+the callback with `None` one time and ends. `stop()` sends the
 stop command, ends the poll thread and calls the callback with `None`. A
 new `play()` ends the poll thread with no callback. `shutdown()` calls
 `stop()`, so each ended or stopped play gets one `None`.

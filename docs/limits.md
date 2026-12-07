@@ -25,6 +25,13 @@ the start of the asked track.
 `test/test_events.py::TestStart::test_switch_while_old_track_plays` shows
 this behaviour.
 
+## Reports and the next play
+
+The watcher reports with no lock held, so the host can call a verb from an
+event. A `play()` of the host can therefore come between the check of the
+watcher and its report. Such a report names the uri of the earlier track.
+ovos-media drops an end or an error with the uri of an earlier track.
+
 ## Position
 
 The position comes from a local clock, not from the server. A seek from

@@ -42,9 +42,11 @@ changes from outside that a poll sees set this state.
   state is `playing`. It then pauses the local clock at once.
 - `resume()` sends `play` only when the state is `paused`.
 
-After an own command, the watcher ignores the polls until one shows the
-state that the command asked for. A poll that the server answers before it
-applies the command therefore reports nothing. A pause and a resume inside
+After an own command, the watcher ignores the first poll when it does not
+show the state that the command asked for: the server can answer that poll
+before it applies the command. Each later poll is an ordinary observation,
+so a resume from the Music Assistant application after an own pause gives
+`RESUMED` on the second poll. A pause and a resume inside
 one poll interval report no event, and the player plays at the end.
 
 The end by duration applies only to a poll that shows `playing`.
