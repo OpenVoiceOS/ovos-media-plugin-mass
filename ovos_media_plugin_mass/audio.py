@@ -1,15 +1,21 @@
+import threading
+
 from ovos_plugin_manager.templates.audio import AudioBackend
 from ovos_utils.log import LOG
 
 from py_music_assistant import SimpleHTTPMusicAssistantClient
 
-from ovos_media_plugin_mass.media import PlaybackTimestampTracker
+from ovos_media_plugin_mass.media import (DEFAULT_PLAYER_PING_INTERVAL,
+                                          PLAYER_PING_INTERVAL_CONF_KEY,
+                                          PlaybackTimestampTracker)
 
 
 class MAssAudioService(AudioBackend):
     """Music Assistant backend for the legacy ovos-audio service.
 
-    A v1 ``AudioBackend`` of its own: it does not wrap the v2 backend.
+    A v1 ``AudioBackend`` of its own: it does not wrap the v2 backend. A
+    poll thread per play calls the track start callback with ``None`` when
+    the track ends.
     """
 
     def __init__(self, config, bus, name='mass'):
@@ -24,6 +30,12 @@ class MAssAudioService(AudioBackend):
         self.tracker = PlaybackTimestampTracker()
         self.meta: dict = {}
         self._playing = False
+        self._play = 0  # number of the current play
+        self.poll_interval = self.config.get(PLAYER_PING_INTERVAL_CONF_KEY,
+                                             DEFAULT_PLAYER_PING_INTERVAL)
+        self._lock = threading.Lock()
+        self._closed = threading.Event()
+        self._watcher = None
 
     @property
     def _queue_id(self) -> str:
@@ -45,22 +57,65 @@ class MAssAudioService(AudioBackend):
         info = self.api.track_info(uri) or {}
         self.meta = {"uri": uri, "name": info.get("name"),
                      "duration": info.get("duration")}
+        with self._lock:
+            self._play += 1
+            play = self._play
+            self._playing = False
         self.tracker = PlaybackTimestampTracker(info.get("duration") or -1)
         self.api.play_media(self._queue_id, uri)
         self.tracker.start()
         self._playing = True
         if self._track_start_callback:
             self._track_start_callback(uri)
+        self._watcher = threading.Thread(target=self._watch, args=(play,), daemon=True,
+                                         name=f"MAss-watch-legacy-{play}")
+        self._watcher.start()
+
+    def _watch(self, play: int) -> None:
+        started = False  # the player showed "playing" in this play
+        while not self._closed.wait(self.poll_interval):
+            if play != self._play:
+                return
+            try:
+                seen = (self.api.get_player_state(self.player_id) or {}).get("state")
+            except Exception as e:
+                LOG.warning(f"failed to read MAss player state: {e}")
+                continue
+            started = started or seen == "playing"
+            if not started:
+                continue
+            duration = self.tracker.duration
+            ended = seen not in ("playing", "paused") or (
+                seen == "playing" and duration > 0
+                and self.tracker.current_timestamp >= duration)
+            if ended:
+                with self._lock:
+                    if play != self._play:
+                        return
+                    self._play += 1
+                    self._playing = False
+                self.tracker.stop()
+                if self._track_start_callback:
+                    self._track_start_callback(None)
+                return
 
     def stop(self) -> bool:
-        if not self._playing:
-            return False
-        self._playing = False
+        with self._lock:
+            if not self._playing:
+                return False
+            self._playing = False
+            self._play += 1  # the poll thread of this play ends
         self.api.player_command_stop(self.player_id)
         self.tracker.stop()
         if self._track_start_callback:
             self._track_start_callback(None)
         return True
+
+    def shutdown(self):
+        self.stop()
+        self._closed.set()
+        if self._watcher is not None and self._watcher is not threading.current_thread():
+            self._watcher.join(timeout=self.poll_interval + 1)
 
     def pause(self):
         self.api.queue_command_pause(self._queue_id)

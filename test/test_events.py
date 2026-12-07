@@ -195,3 +195,138 @@ class TestSupportedUris(EventTest):
     def test_unavailable_player(self):
         self.fake.available = False
         self.assertEqual(self.backend.supported_uris(), [])
+
+
+class TestPauseGuards(EventTest):
+    """F2: pause() and resume() decide from the state that the plugin asked for."""
+
+    def commands(self):
+        return [c for c in self.fake.calls if c in (("play_pause",), ("play",))]
+
+    def test_pause_then_resume_inside_one_poll_interval(self):
+        self.start(A)
+        self.settle()
+        self.backend.poll_interval = 0.2
+        self.settle()
+        self.backend.pause()
+        self.backend.resume()
+        self.backend.poll_interval = 0.01
+        self.settle()
+        self.assertEqual(self.commands(), [("play_pause",), ("play",)])
+        self.assertEqual(self.fake.state, "playing")
+        self.assertEqual(self.rec.events, [(START, A)])
+
+    def test_pause_two_times_sends_one_toggle(self):
+        self.start(A)
+        self.backend.pause()
+        self.backend.pause()
+        self.settle()
+        self.assertEqual(self.commands(), [("play_pause",)])
+        self.assertEqual(self.fake.state, "paused")
+
+    def test_resume_two_times_sends_one_play(self):
+        self.start(A)
+        self.backend.pause()
+        self.backend.resume()
+        self.backend.resume()
+        self.settle()
+        self.assertEqual(self.commands(), [("play_pause",), ("play",)])
+
+    def test_resume_with_no_pause_sends_nothing(self):
+        self.start(A)
+        self.backend.resume()
+        self.settle()
+        self.assertEqual(self.commands(), [])
+
+    def test_no_queue_leaves_the_state(self):
+        self.start(A)
+        self.fake.queue_none = True
+        self.backend.pause()
+        self.assertEqual(self.commands(), [])
+        self.fake.queue_none = False
+        self.backend.pause()
+        self.assertEqual(self.commands(), [("play_pause",)])
+
+
+class TestClockWhilePaused(EventTest):
+    """F3: the local clock does not end a paused track."""
+
+    def test_seek_while_paused_keeps_the_target(self):
+        self.fake.tracks[A] = {"name": "a", "duration": 100}
+        self.start(A)
+        self.backend.pause()
+        self.backend.set_track_position(99500)
+        self.settle()
+        self.assertEqual(self.backend.get_track_position(), 99000)
+        self.assertEqual(self.rec.events, [(START, A)])
+
+    def test_outside_pause_before_the_end_does_not_end(self):
+        self.fake.tracks[A] = {"name": "a", "duration": 0.15}
+        self.start(A)
+        self.fake.state = "paused"
+        self.assertTrue(self.rec.wait(2))
+        self.assertEqual(self.rec.events[-1], (PlaybackEvent.PAUSED, A))
+        self.backend.tracker.seek(0.14)  # 10 ms before the end
+        self.fake.wait_polls(20)  # 200 ms of polls while paused
+        self.assertEqual(self.rec.events, [(START, A), (PlaybackEvent.PAUSED, A)])
+        self.fake.state = "playing"
+        self.assertTrue(self.rec.wait(4))
+        self.assertEqual(self.rec.events[2:], [(PlaybackEvent.RESUMED, A), (END, A)])
+
+
+    def test_paused_poll_past_the_duration_does_not_end(self):
+        self.fake.tracks[A] = {"name": "a", "duration": 100}
+        self.start(A)
+        self.fake.state = "paused"
+        self.backend.tracker.seek(100)
+        self.assertTrue(self.rec.wait(2))
+        self.fake.wait_polls(5)
+        self.assertEqual(self.rec.events, [(START, A), (PlaybackEvent.PAUSED, A)])
+
+
+class TestStartPerPlay(EventTest):
+    """F4: a start belongs to one play."""
+
+    def test_play_between_poll_and_start_report(self):
+        self.backend.load_track(A)
+
+        def replace():
+            self.backend.load_track(B)
+            self.backend.play()
+
+        self.fake.start_after_polls = 1
+        self.fake.switch_keeps_playing = True
+        self.fake.on_read = replace
+        self.backend.play()
+        self.assertTrue(self.rec.wait(1))
+        self.settle()
+        self.assertEqual(self.rec.events, [(START, B)])
+
+
+class TestExactValues(EventTest):
+    """F5."""
+
+    def test_refused_stop_keeps_the_play(self):
+        self.start(A)
+        self.fake.refuse_stop = True
+        self.assertIs(self.backend.stop(), False)
+        self.assertEqual(self.backend.get_track_length(), -1)
+        self.assertTrue(self.backend._watcher.is_alive())
+        self.fake.refuse_stop = False
+        self.assertIs(self.backend.stop(), True)
+
+    def test_position_in_milliseconds(self):
+        self.fake.tracks[A] = {"name": "a", "duration": 100}
+        self.start(A)
+        self.backend.pause()
+        self.backend.set_track_position(42500)
+        self.assertEqual(self.backend.get_track_position(), 42000)
+
+    def test_volume_commands(self):
+        self.backend.lower_volume()
+        self.backend.restore_volume()
+        self.assertEqual(self.fake.calls, [("volume_down",), ("volume_up",)])
+
+    def test_none_player_state_gives_no_uris(self):
+        self.fake.state_none = True
+        self.assertEqual(self.backend.supported_uris(), [])

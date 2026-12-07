@@ -43,7 +43,8 @@ class PlaybackTimestampTracker:
 
     def seek(self, position: int):
         self.accumulator = position
-        self.start_ts = time.time()
+        if self.recording:
+            self.start_ts = time.time()
 
     def resume(self):
         self.start_ts = time.time()
@@ -83,9 +84,10 @@ class PlaybackTimestampTracker:
 class MAssBaseService(RemoteAudioPlayerBackend):
     """Playback on one Music Assistant player.
 
-    The player is remote. ``play()``, ``pause()``, ``resume()`` and
-    ``_stop()`` only send commands. The watcher thread of each play polls
-    the player state and is the only thing that reports events.
+    The player is remote. ``pause()``, ``resume()`` and ``_stop()`` only send
+    commands. ``play()`` reports ``ERROR`` when ``play_media`` raises. Else
+    the watcher thread of each play polls the player state and reports the
+    events.
     """
 
     can_pause = True
@@ -108,10 +110,15 @@ class MAssBaseService(RemoteAudioPlayerBackend):
         self._uri: Optional[str] = None
         self._play = 0  # number of the current play
         self._live = False  # the current play has not ended
-        self._started = False  # the player confirmed the current play
-        self._asked_state: Optional[str] = None  # state that our last verb asked for
-        self._seen_state: Optional[str] = None  # state of the last poll
-        self._lock = threading.Lock()
+        self._confirmed_play = 0  # number of the play whose start the player showed
+        # The state that the player has for the plugin: set by the verbs and
+        # by the watcher when it sees a change from outside.
+        self._asked_state: Optional[str] = None
+        # The state that an own verb asked for and no poll showed yet.
+        self._pending_state: Optional[str] = None
+        # Reentrant: the host can call a verb from an event that the
+        # watcher reports while it holds the lock.
+        self._lock = threading.RLock()
         self._closed = threading.Event()
         self._watcher: Optional[threading.Thread] = None
 
@@ -157,9 +164,16 @@ class MAssBaseService(RemoteAudioPlayerBackend):
         self._uri = uri
         return True
 
+    def _queue_id(self) -> Optional[str]:
+        try:
+            return self.api.get_active_queue(self.player_id)["queue_id"]
+        except Exception as e:
+            LOG.warning(f"no active MAss queue for {self.player_id}: {e}")
+            return None
+
     def play(self):
-        """Ask the server to play the loaded track. Reports nothing: the
-        watcher of this play reports the start, the end or the error."""
+        """Ask the server to play the loaded track. The watcher of this play
+        reports the start and the end. A failed ``play_media`` is an ERROR."""
         uri = self._uri
         if not uri:
             LOG.warning("play() called with no track loaded")
@@ -168,8 +182,8 @@ class MAssBaseService(RemoteAudioPlayerBackend):
             self._play += 1
             play = self._play
             self._live = True
-            self._started = False
-            self._asked_state = "playing"
+            self._asked_state = None
+            self._pending_state = None
             self.tracker = PlaybackTimestampTracker(self.meta.get("duration") or -1)
         try:
             self.api.play_media(self.api.get_active_queue(self.player_id)["queue_id"], uri)
@@ -183,6 +197,10 @@ class MAssBaseService(RemoteAudioPlayerBackend):
                                          daemon=True, name=f"MAss-watch-{play}")
         self._watcher.start()
 
+    @property
+    def _started(self) -> bool:
+        return self._live and self._confirmed_play == self._play
+
     def _current(self, play: int) -> bool:
         return play == self._play and self._live and not self._closed.is_set()
 
@@ -192,9 +210,8 @@ class MAssBaseService(RemoteAudioPlayerBackend):
             if not self._current(play):
                 return
             self._live = False
-            self._started = False
             self.tracker.stop()
-        self.report_track_end(uri=uri, error=error)
+            self.report_track_end(uri=uri, error=error)
 
     def _watch(self, play: int, uri: str) -> None:
         deadline = time.monotonic() + self.start_timeout
@@ -205,29 +222,32 @@ class MAssBaseService(RemoteAudioPlayerBackend):
                 state = self.api.get_player_state(self.player_id)
                 if state is None:
                     raise ConnectionError(f"MAss player {self.player_id} not found")
+                seen = state.get("state")
             except Exception as e:
                 LOG.error(f"lost the MAss player during {uri}: {e}")
                 self._end(play, uri, error=e)
                 return
-            if not self._current(play):
-                return
-            self.player_state = state
-            seen = state.get("state")
-            if not self._started:
-                if seen == "playing":
-                    self._started = True
-                    self._seen_state = seen
-                    self.tracker.start()
-                    self.report(PlaybackEvent.TRACK_START, uri=uri)
-                elif time.monotonic() > deadline:
-                    self._end(play, uri, error=f"the player did not start {uri} "
-                                                f"within {self.start_timeout}s")
+            with self._lock:
+                # A later play() or stop() can come during the poll.
+                if not self._current(play):
                     return
-                continue
-            if seen not in ("playing", "paused") or self._duration_reached():
-                self._end(play, uri)
-                return
-            self._observe(seen, uri)
+                self.player_state = state
+                if self._confirmed_play != play:
+                    if seen == "playing":
+                        self._confirmed_play = play
+                        self._asked_state = "playing"
+                        self.tracker.start()
+                        self.report(PlaybackEvent.TRACK_START, uri=uri)
+                    elif time.monotonic() > deadline:
+                        self._end(play, uri, error=f"the player did not start {uri} "
+                                                    f"within {self.start_timeout}s")
+                        return
+                    continue
+                if seen not in ("playing", "paused") or (
+                        seen == "playing" and self._duration_reached()):
+                    self._end(play, uri)
+                    return
+                self._observe(seen, uri)
 
     def _duration_reached(self) -> bool:
         # A queue that holds more items can keep the player "playing" after
@@ -236,18 +256,21 @@ class MAssBaseService(RemoteAudioPlayerBackend):
         return duration > 0 and self.tracker.current_timestamp >= duration
 
     def _observe(self, seen: str, uri: str) -> None:
-        """Report a pause or a resume that this plugin did not ask for."""
-        if seen == self._seen_state:
+        """Report a pause or a resume that this plugin did not ask for.
+        A poll that does not show the state of an own command yet is stale."""
+        if self._pending_state is not None:
+            if seen == self._pending_state:
+                self._pending_state = None
             return
-        self._seen_state = seen
+        if seen == self._asked_state:
+            return
+        self._asked_state = seen
         if seen == "paused":
             self.tracker.pause()
+            self.report(PlaybackEvent.PAUSED, uri=uri)
         else:
             self.tracker.resume()
-        if seen != self._asked_state:
-            self._asked_state = seen
-            self.report(PlaybackEvent.PAUSED if seen == "paused"
-                        else PlaybackEvent.RESUMED, uri=uri)
+            self.report(PlaybackEvent.RESUMED, uri=uri)
 
     def _stop(self) -> bool:
         """Ask the server to stop and end the current play with no report."""
@@ -261,21 +284,31 @@ class MAssBaseService(RemoteAudioPlayerBackend):
             return False
         with self._lock:
             self._live = False
-            self._started = False
-            self._play += 1  # the watcher of the stopped play ends
             self.tracker.stop()
         return True
 
     def pause(self):
-        if self._started and self._seen_state == "playing":
-            self._asked_state = "paused"
-            # player_queues/play_pause toggles, so only when playing
-            self.api.queue_command_pause(self.api.get_active_queue(self.player_id)["queue_id"])
+        with self._lock:
+            if not (self._started and self._asked_state == "playing"):
+                return
+            queue_id = self._queue_id()
+            if queue_id is None:
+                return
+            # player_queues/play_pause toggles
+            self.api.queue_command_pause(queue_id)
+            self._asked_state = self._pending_state = "paused"
+            self.tracker.pause()
 
     def resume(self):
-        if self._started and self._seen_state == "paused":
-            self._asked_state = "playing"
-            self.api.queue_command_play(self.api.get_active_queue(self.player_id)["queue_id"])
+        with self._lock:
+            if not (self._started and self._asked_state == "paused"):
+                return
+            queue_id = self._queue_id()
+            if queue_id is None:
+                return
+            self.api.queue_command_play(queue_id)
+            self._asked_state = self._pending_state = "playing"
+            self.tracker.resume()
 
     def lower_volume(self):
         self.api.player_command_volume_down(self.player_id)

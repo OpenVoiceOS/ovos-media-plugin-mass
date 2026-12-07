@@ -14,6 +14,17 @@ from ovos_media_plugin_mass import media
 WATCH_PREFIX = "MAss-watch-"
 
 
+class PolledState(dict):
+    """A poll result that calls ``fake.on_read`` when the plugin reads it."""
+    fake = None
+
+    def get(self, key, default=None):
+        if key == "state" and self.fake.on_read:
+            hook, self.fake.on_read = self.fake.on_read, None
+            hook()
+        return super().get(key, default)
+
+
 class FakeMass:
     start_after_polls = 3  # polls after play_media until "playing"
 
@@ -31,6 +42,10 @@ class FakeMass:
         self.polls = 0
         self.calls = []
         self.tracks = {}
+        self.queue_none = False  # get_active_queue returns None
+        self.state_none = False  # get_player_state returns None
+        self.refuse_stop = False  # player_command_stop raises
+        self.on_read = None  # called once, when the plugin reads "state" of a poll
 
     def get_player_state(self, player_id):
         with self.cond:
@@ -38,16 +53,22 @@ class FakeMass:
             self.cond.notify_all()
             if self.lost:
                 raise ConnectionError("MAss server unreachable")
+            if self.state_none:
+                return None
             if self.pending and not self.holding:
                 self.pending_polls += 1
                 if self.pending_polls >= self.start_after_polls:
                     self.state, self.audible, self.pending = "playing", self.pending, None
-            return {"state": self.state, "available": self.available,
-                    "current_track": "fake"}
+            result = PolledState(state=self.state, available=self.available,
+                                 current_track="fake")
+            result.fake = self
+        return result
 
     def get_active_queue(self, player_id):
         if self.lost:
             raise ConnectionError("MAss server unreachable")
+        if self.queue_none:
+            return None
         return {"queue_id": "queue-1"}
 
     def play_media(self, queue_id, media_uri):
@@ -62,6 +83,8 @@ class FakeMass:
 
     def player_command_stop(self, player_id):
         self.calls.append(("stop",))
+        if self.refuse_stop:
+            raise ConnectionError("stop refused")
         with self.cond:
             self.state, self.audible, self.pending = "idle", None, None
 
