@@ -1,7 +1,8 @@
 # Configuration
 
 The fastest path is `ovos-mass-autoconfigure`, which scans your Music Assistant
-server and writes one backend entry per player. The keys it sets:
+server and writes one backend entry per player. For a script, give
+`--url` and `--default` (an index or a `player_id`). The keys it sets:
 
 | Key | Required | Meaning |
 |---|---|---|
@@ -13,6 +14,7 @@ server and writes one backend entry per player. The keys it sets:
 | `force_enable_http` | no | also accept `http`/`https` stream uris |
 | `force_enable_spotify` | no | also accept `spotify` uris |
 | `active` | no | set `false` to disable this backend |
+| `player_ping_interval` | no | seconds between two polls of the player state, default `5` |
 
 ## ovos-media (current stack)
 

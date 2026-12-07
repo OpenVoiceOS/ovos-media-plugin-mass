@@ -14,16 +14,17 @@
 #
 import threading
 import time
+from typing import Optional
 
-from ovos_plugin_manager.templates.media import MediaBackend, RemoteAudioPlayerBackend
-from ovos_utils import create_daemon
+from ovos_plugin_manager.templates.media import PlaybackEvent, RemoteAudioPlayerBackend
 from ovos_utils.log import LOG
 
 from py_music_assistant import SimpleHTTPMusicAssistantClient
 
-# config key controlling how often the player state is polled, in seconds
+# config key for the seconds between two polls of the player state
 PLAYER_PING_INTERVAL_CONF_KEY = "player_ping_interval"
 DEFAULT_PLAYER_PING_INTERVAL = 5
+
 
 
 class PlaybackTimestampTracker:
@@ -79,87 +80,72 @@ class PlaybackTimestampTracker:
         return ts
 
 
-class MAssBaseService(MediaBackend):
+class MAssBaseService(RemoteAudioPlayerBackend):
+    """Playback on one Music Assistant player.
+
+    The player is remote. ``play()``, ``pause()``, ``resume()`` and
+    ``_stop()`` only send commands. The watcher thread of each play polls
+    the player state and is the only thing that reports events.
     """
-        Backend for playback on a specific music assistant player
-    """
+
+    can_pause = True
+    can_seek = True  # SimpleHTTPMusicAssistantClient.player_command_seek
+    start_timeout = 30  # seconds that the player has to show "playing"
 
     def __init__(self, config, bus=None):
         super().__init__(config, bus)
-        self.connection_attempts = 0
-        self.bus = bus
-        self.config = config
-
-        if self.config is None or 'url' not in self.config:
+        if 'url' not in self.config:
             raise ValueError("MAss server url not set!")
-        else:
-            self.url = self.config['url']
-
-        if self.config is None or 'identifier' not in self.config:
-            raise ValueError("MAss identifier not set!")  # Can't connect since no id is specified
-        else:
-            self.player_id = self.config['identifier']
-
+        if 'identifier' not in self.config:
+            raise ValueError("MAss identifier not set!")
+        self.url = self.config['url']
+        self.player_id = self.config['identifier']
         self.api = SimpleHTTPMusicAssistantClient(self.url, token=self.config.get("token"))
+        self.poll_interval = self.config.get(PLAYER_PING_INTERVAL_CONF_KEY,
+                                             DEFAULT_PLAYER_PING_INTERVAL)
         self.tracker = PlaybackTimestampTracker()
-        self.is_playing = False
-        self.meta: dict = {}
-
-        # player availability check
         self.player_state = {"available": False}
-        self._ping_interval = self.config.get(PLAYER_PING_INTERVAL_CONF_KEY,
-                                                DEFAULT_PLAYER_PING_INTERVAL)
-        self._ping_stop_event = threading.Event()
-        self._ping_thread = None
-        self.refresh_player_state()
-        self._start_ping_loop()
+        self._uri: Optional[str] = None
+        self._play = 0  # number of the current play
+        self._live = False  # the current play has not ended
+        self._started = False  # the player confirmed the current play
+        self._asked_state: Optional[str] = None  # state that our last verb asked for
+        self._seen_state: Optional[str] = None  # state of the last poll
+        self._lock = threading.Lock()
+        self._closed = threading.Event()
+        self._watcher: Optional[threading.Thread] = None
 
-    def refresh_player_state(self) -> None:
-        """Fetch the current player state from the MAss API.
-
-        A player that is no longer reachable/known to the server is
-        reported as unavailable instead of leaving ``player_state`` as
-        ``None``.
-        """
+    def refresh_player_state(self) -> dict:
         state = self.api.get_player_state(self.player_id)
         self.player_state = state if state is not None else {"available": False}
+        return self.player_state
 
-    def _start_ping_loop(self) -> None:
-        """Start the background thread that periodically refreshes player state.
+    def supported_uris(self):
+        try:
+            state = self.refresh_player_state()
+        except Exception as e:
+            LOG.warning(f"failed to read MAss player state: {e}")
+            return []
+        if not state.get("available"):
+            return []
+        uris = ["library"]
+        if self.config.get("force_enable_http"):
+            uris += ["http", "https"]
+        if self.config.get("force_enable_spotify"):
+            uris += ["spotify"]
+        return uris
 
-        Uses ``Event.wait`` (not bus self-emission) so the poll interval is
-        configurable via ``player_ping_interval`` (seconds, default 5) and
-        stops promptly when ``shutdown()`` sets the stop event.
-        """
-        if self._ping_thread is not None:
-            return
-
-        def _loop() -> None:
-            while not self._ping_stop_event.wait(self._ping_interval):
-                try:
-                    self.refresh_player_state()
-                except Exception as e:
-                    LOG.warning(f"failed to refresh MAss player state: {e}")
-
-        self._ping_thread = create_daemon(_loop)
-
-    def load_track(self, uri: str, metadata: dict | None = None) -> None:
-        """Load a track URI and populate metadata from the MAss API.
-
-        Stores enriched metadata in ``self.meta`` so that ``track_info()``
-        can return it without a second API call.
-
-        Args:
-            uri: MAss library URI or HTTP URL for the track.
-            metadata: Optional seed metadata dict; enriched in-place.
-        """
-        track_info = self.api.track_info(uri) or {}
-        koi = ['name', 'external_ids', 'duration', 'track_number', 'disc_number']
-        metadata = metadata or {}
-        for k in koi:
+    def load_track(self, uri: str, metadata: dict = None) -> bool:
+        """Keep the uri and add the metadata that the server has."""
+        metadata = dict(metadata or {})
+        try:
+            track_info = self.api.track_info(uri) or {}
+        except Exception as e:
+            LOG.warning(f"no MAss metadata for {uri}: {e}")
+            track_info = {}
+        for k in ('name', 'external_ids', 'duration', 'track_number', 'disc_number'):
             if k in track_info:
                 metadata[k] = track_info[k]
-        # None-guard: a track may have no artists/album, or an artist with no name
         artists = track_info.get('artists') or []
         if artists and isinstance(artists[0], dict) and artists[0].get('name'):
             metadata["artist"] = artists[0]['name']
@@ -167,106 +153,129 @@ class MAssBaseService(MediaBackend):
         if isinstance(album, dict) and album.get('name'):
             metadata["album"] = album['name']
         metadata['uri'] = uri
-        if metadata.get("duration"):
-            self.tracker.duration = metadata["duration"]
         self.meta = metadata
-        super().load_track(uri, metadata)
+        self._uri = uri
+        return True
 
-    def supported_uris(self):
-        """ Return supported uris of mass. """
-        if not (self.player_state or {}).get("available"):
-            return []
-        uris = ["library"]
-        if self.config.get("force_enable_http") or self.player_state["player_type"] in []:  # TODO - which player types support http streams?
-            uris += ["http", "https"]
-        # TODO how to detect for spotify support?
-        # MA allows to turn any player into a spotify player
-        if self.config.get("force_enable_spotify"):
-            uris += ["spotify"]
-        return uris
+    def play(self):
+        """Ask the server to play the loaded track. Reports nothing: the
+        watcher of this play reports the start, the end or the error."""
+        uri = self._uri
+        if not uri:
+            LOG.warning("play() called with no track loaded")
+            return
+        with self._lock:
+            self._play += 1
+            play = self._play
+            self._live = True
+            self._started = False
+            self._asked_state = "playing"
+            self.tracker = PlaybackTimestampTracker(self.meta.get("duration") or -1)
+        try:
+            self.api.play_media(self.api.get_active_queue(self.player_id)["queue_id"], uri)
+        except Exception as e:
+            LOG.error(f"failed to start MAss playback of {uri}: {e}")
+            self._end(play, uri, error=e)
+            return
+        # Started after play_media returned: no poll of this play was sent
+        # before the server had the command.
+        self._watcher = threading.Thread(target=self._watch, args=(play, uri),
+                                         daemon=True, name=f"MAss-watch-{play}")
+        self._watcher.start()
 
-    @property
-    def active_queue(self):
-        return self.api.get_active_queue(self.player_id)
+    def _current(self, play: int) -> bool:
+        return play == self._play and self._live and not self._closed.is_set()
 
-    def play(self, repeat=False):
-        """ Start playback."""
-        self.is_playing = True
-        self.api.play_media(self.active_queue["queue_id"], self._now_playing)
-        self.tracker.start()
-
-        # track start/end callbacks
-        if self._track_start_callback:  # optimistic, we dont have a callback from MA
-            self._track_start_callback(self._now_playing)
-
-        if self.tracker.duration > 0:
-
-            def check_ended() -> None:
-                """Daemon that reports natural end-of-media once duration is reached.
-
-                Guards against firing after an explicit ``stop()`` call by
-                checking ``self.is_playing`` before invoking the callback.
-                """
-                while self.is_playing:
-                    time.sleep(0.1)
-                    if self.is_playing and self.tracker.current_timestamp >= self.tracker.duration:
-                        if self._track_start_callback:
-                            self._track_start_callback(None)
-                        # natural end-of-media (duration reached, no stop()
-                        # requested by us) - ocp_stop() is idempotent
-                        # (no-ops once self._now_playing is None), so it is
-                        # safe to call here even if a stop() races us
-                        self.ocp_stop()
-                        break
-
-            create_daemon(check_ended)
-        else:
-            # duration unknown (e.g. a live/radio stream, or the MAss API
-            # didn't report one) - the timestamp-based check above can never
-            # fire, so we would never detect a natural end. Fall back to
-            # polling the player's reported state (refreshed by the ping
-            # loop into self.player_state at player_ping_interval) and treat
-            # idle/stopped - after we know playback actually started - as a
-            # natural end.
-            def watch_player_state() -> None:
-                while self.is_playing:
-                    time.sleep(self._ping_interval)
-                    if self.is_playing and (self.player_state or {}).get("state") in ("idle", "stopped"):
-                        if self._track_start_callback:
-                            self._track_start_callback(None)
-                        self.ocp_stop()
-                        break
-
-            create_daemon(watch_player_state)
-
-    def stop(self):
-        """ Stop playback and quit app. """
-        if self.is_playing:
-            self.is_playing = False
-            self.api.player_command_stop(self.player_id)
+    def _end(self, play: int, uri: str, error=None) -> None:
+        """The one end path: ends ``play`` and reports its end once."""
+        with self._lock:
+            if not self._current(play):
+                return
+            self._live = False
+            self._started = False
             self.tracker.stop()
-            return True
+        self.report_track_end(uri=uri, error=error)
+
+    def _watch(self, play: int, uri: str) -> None:
+        deadline = time.monotonic() + self.start_timeout
+        while not self._closed.wait(self.poll_interval):
+            if not self._current(play):
+                return
+            try:
+                state = self.api.get_player_state(self.player_id)
+                if state is None:
+                    raise ConnectionError(f"MAss player {self.player_id} not found")
+            except Exception as e:
+                LOG.error(f"lost the MAss player during {uri}: {e}")
+                self._end(play, uri, error=e)
+                return
+            if not self._current(play):
+                return
+            self.player_state = state
+            seen = state.get("state")
+            if not self._started:
+                if seen == "playing":
+                    self._started = True
+                    self._seen_state = seen
+                    self.tracker.start()
+                    self.report(PlaybackEvent.TRACK_START, uri=uri)
+                elif time.monotonic() > deadline:
+                    self._end(play, uri, error=f"the player did not start {uri} "
+                                                f"within {self.start_timeout}s")
+                    return
+                continue
+            if seen not in ("playing", "paused") or self._duration_reached():
+                self._end(play, uri)
+                return
+            self._observe(seen, uri)
+
+    def _duration_reached(self) -> bool:
+        # A queue that holds more items can keep the player "playing" after
+        # this track ended, so a known duration also ends the track.
+        duration = self.tracker.duration
+        return duration > 0 and self.tracker.current_timestamp >= duration
+
+    def _observe(self, seen: str, uri: str) -> None:
+        """Report a pause or a resume that this plugin did not ask for."""
+        if seen == self._seen_state:
+            return
+        self._seen_state = seen
+        if seen == "paused":
+            self.tracker.pause()
         else:
+            self.tracker.resume()
+        if seen != self._asked_state:
+            self._asked_state = seen
+            self.report(PlaybackEvent.PAUSED if seen == "paused"
+                        else PlaybackEvent.RESUMED, uri=uri)
+
+    def _stop(self) -> bool:
+        """Ask the server to stop and end the current play with no report."""
+        with self._lock:
+            if not self._live:
+                return False
+        try:
+            self.api.player_command_stop(self.player_id)
+        except Exception as e:
+            LOG.warning(f"failed to stop MAss player: {e}")
             return False
+        with self._lock:
+            self._live = False
+            self._started = False
+            self._play += 1  # the watcher of the stopped play ends
+            self.tracker.stop()
+        return True
 
     def pause(self):
-        """ Pause current playback. """
-        self.api.queue_command_pause(self.active_queue["queue_id"])
-        self.tracker.pause()
+        if self._started and self._seen_state == "playing":
+            self._asked_state = "paused"
+            # player_queues/play_pause toggles, so only when playing
+            self.api.queue_command_pause(self.api.get_active_queue(self.player_id)["queue_id"])
 
     def resume(self):
-        self.api.queue_command_play(self.active_queue["queue_id"])
-        self.tracker.resume()
-
-    def next_track(self):
-        """Skip to the next track in the Music Assistant queue."""
-        self.api.queue_command_next(self.active_queue["queue_id"])
-        self.tracker.start()
-
-    def previous_track(self):
-        """Return to the previous track in the Music Assistant queue."""
-        self.api.queue_command_previous(self.active_queue["queue_id"])
-        self.tracker.start()
+        if self._started and self._seen_state == "paused":
+            self._asked_state = "playing"
+            self.api.queue_command_play(self.api.get_active_queue(self.player_id)["queue_id"])
 
     def lower_volume(self):
         self.api.player_command_volume_down(self.player_id)
@@ -275,85 +284,35 @@ class MAssBaseService(MediaBackend):
         self.api.player_command_volume_up(self.player_id)
 
     def shutdown(self):
-        """ Disconnect from the device and stop the player-state poll thread. """
-        self._ping_stop_event.set()
-        if self._ping_thread is not None:
-            self._ping_thread.join(timeout=self._ping_interval + 1)
-            self._ping_thread = None
-        self.stop()
+        """Stop the playback and end the watcher thread."""
+        super().shutdown()
+        self._closed.set()
+        watcher = self._watcher
+        if watcher is not None and watcher is not threading.current_thread():
+            watcher.join(timeout=self.poll_interval + 1)
 
-    def get_track_length(self):
-        """
-        getting the duration of the audio in milliseconds
-        """
-        return (self.tracker.duration or self.tracker.current_timestamp) * 1000
+    def get_track_length(self) -> Optional[int]:
+        """Milliseconds; None when nothing plays, -1 when the length is unknown."""
+        if not self._started:
+            return None
+        if self.tracker.duration > 0:
+            return int(self.tracker.duration * 1000)
+        return -1
 
-    def get_track_position(self):
-        """
-        get current position in milliseconds
-        """
-        ts = self.tracker.current_timestamp
-        return ts * 1000  # calculate approximate
+    def get_track_position(self) -> Optional[int]:
+        """Milliseconds from the confirmed start; None when nothing plays."""
+        if not self._started:
+            return None
+        return int(max(self.tracker.current_timestamp, 0) * 1000)
 
     def set_track_position(self, milliseconds: int) -> None:
-        """Seek to an absolute position in the current track.
-
-        Args:
-            milliseconds: Target position in milliseconds from the start of
-                the track.
-        """
         seconds = int(milliseconds / 1000)
         self.api.player_command_seek(self.player_id, seconds)
         self.tracker.seek(seconds)
 
     def track_info(self) -> dict:
-        """Return metadata for the currently loaded track.
-
-        Metadata is populated during :meth:`load_track` from the MAss API.
-        Returns an empty dict when no track has been loaded yet.
-
-        Returns:
-            dict: Track metadata keys may include ``name``, ``artist``,
-                ``album``, ``duration``, ``uri``, ``track_number``,
-                ``disc_number``, and ``external_ids``.
-        """
-        return getattr(self, "meta", {})
-
-    def seek_forward(self, seconds: float) -> None:
-        """Seek forward by a relative number of seconds.
-
-        Computes the new absolute position from the current tracker timestamp,
-        clamps it to the track duration, then issues a MAss seek command and
-        updates the local tracker.
-
-        Args:
-            seconds: Number of seconds to seek forward.
-        """
-        current = max(self.tracker.current_timestamp, 0)
-        new_position = current + seconds
-        if self.tracker.duration > 0:
-            new_position = min(new_position, self.tracker.duration)
-        new_position = int(new_position)
-        self.api.player_command_seek(self.player_id, new_position)
-        self.tracker.seek(new_position)
-
-    def seek_backward(self, seconds: float) -> None:
-        """Seek backward by a relative number of seconds.
-
-        Computes the new absolute position from the current tracker timestamp,
-        clamps it to zero, then issues a MAss seek command and updates the
-        local tracker.
-
-        Args:
-            seconds: Number of seconds to seek backward.
-        """
-        current = max(self.tracker.current_timestamp, 0)
-        new_position = max(current - seconds, 0)
-        new_position = int(new_position)
-        self.api.player_command_seek(self.player_id, new_position)
-        self.tracker.seek(new_position)
+        return self.meta
 
 
-class MAssOCPAudioService(RemoteAudioPlayerBackend, MAssBaseService):
-    def __init__(self, config, bus=None):
-        super().__init__(config, bus)
+class MAssOCPAudioService(MAssBaseService):
+    """Entry point class of the ``opm.media.audio`` plugin."""

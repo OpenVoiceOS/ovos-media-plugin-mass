@@ -20,7 +20,7 @@ provider.search ─▶ Release(uri="library://track/42")
           ovos-media daemon picks this backend
                           │
                           ▼
-        MAssOCPAudioService.load_track(uri) ─▶ play on the Music Assistant player
+        MAssOCPAudioService.load_track(uri), play() ─▶ the Music Assistant player
 ```
 
 The catalog/search half is the companion
@@ -42,4 +42,6 @@ See:
 
 - [architecture.md](architecture.md): the class layers and playback flow
 - [configuration.md](configuration.md): config keys for both stacks
+- [events.md](events.md): which event the backend reports, and when
+- [limits.md](limits.md): known limits and what the tests do not prove
 - [faq.md](faq.md): common questions

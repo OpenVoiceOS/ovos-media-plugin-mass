@@ -25,9 +25,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# ovoscope[audio] for the legacy AudioServiceHarness, [media] for OCPPlayerHarness
-# (the OCP-player e2e). CI installs ovoscope from git until the new alpha publishes
-# to PyPI.
+# ovoscope[media] has the MediaBackend conformance harness
 test = ["pytest", "pytest-cov", "ovoscope[audio,media]>=1.16.2a1"]
 
 [project.urls]

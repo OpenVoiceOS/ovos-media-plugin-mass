@@ -1,93 +1,101 @@
 from ovos_plugin_manager.templates.audio import AudioBackend
 from ovos_utils.log import LOG
 
-from ovos_media_plugin_mass.media import MAssOCPAudioService
+from py_music_assistant import SimpleHTTPMusicAssistantClient
+
+from ovos_media_plugin_mass.media import PlaybackTimestampTracker
 
 
 class MAssAudioService(AudioBackend):
-    """
-        MAss Audio backend - old style plugin for ovos-audio (not ovos-media)
+    """Music Assistant backend for the legacy ovos-audio service.
+
+    A v1 ``AudioBackend`` of its own: it does not wrap the v2 backend.
     """
 
     def __init__(self, config, bus, name='mass'):
         super().__init__(config, bus, name)
-        self.mass = MAssOCPAudioService(self.config, bus=self.bus)
+        if 'url' not in self.config:
+            raise ValueError("MAss server url not set!")
+        if 'identifier' not in self.config:
+            raise ValueError("MAss identifier not set!")
+        self.player_id = self.config['identifier']
+        self.api = SimpleHTTPMusicAssistantClient(self.config['url'],
+                                                  token=self.config.get("token"))
+        self.tracker = PlaybackTimestampTracker()
+        self.meta: dict = {}
+        self._playing = False
 
-    def set_track_start_callback(self, callback_func):
-        self.mass.set_track_start_callback(callback_func)
+    @property
+    def _queue_id(self) -> str:
+        return self.api.get_active_queue(self.player_id)["queue_id"]
 
     def supported_uris(self):
-        return self.mass.supported_uris()
+        state = self.api.get_player_state(self.player_id) or {}
+        if not state.get("available"):
+            return []
+        uris = ["library"]
+        if self.config.get("force_enable_http"):
+            uris += ["http", "https"]
+        if self.config.get("force_enable_spotify"):
+            uris += ["spotify"]
+        return uris
 
     def play(self, repeat=False):
-        self.mass.play()
+        uri = self._now_playing
+        info = self.api.track_info(uri) or {}
+        self.meta = {"uri": uri, "name": info.get("name"),
+                     "duration": info.get("duration")}
+        self.tracker = PlaybackTimestampTracker(info.get("duration") or -1)
+        self.api.play_media(self._queue_id, uri)
+        self.tracker.start()
+        self._playing = True
+        if self._track_start_callback:
+            self._track_start_callback(uri)
 
     def stop(self) -> bool:
-        return self.mass.stop() or False
+        if not self._playing:
+            return False
+        self._playing = False
+        self.api.player_command_stop(self.player_id)
+        self.tracker.stop()
+        if self._track_start_callback:
+            self._track_start_callback(None)
+        return True
 
     def pause(self):
-        self.mass.pause()
+        self.api.queue_command_pause(self._queue_id)
+        self.tracker.pause()
 
     def resume(self):
-        self.mass.resume()
+        self.api.queue_command_play(self._queue_id)
+        self.tracker.resume()
 
     def next(self):
-        self.mass.next_track()
+        self.api.queue_command_next(self._queue_id)
 
     def previous(self):
-        self.mass.previous_track()
+        self.api.queue_command_previous(self._queue_id)
 
     def lower_volume(self):
-        self.mass.lower_volume()
+        self.api.player_command_volume_down(self.player_id)
 
     def restore_volume(self):
-        self.mass.restore_volume()
+        self.api.player_command_volume_up(self.player_id)
 
     def track_info(self):
-        """ Extract info of current track. """
-        return self.mass.meta
+        return self.meta
 
     def get_track_length(self) -> int:
-        """
-        getting the duration of the audio in milliseconds
-        """
-        # we only can estimate how much we already played as a minimum value
-        return self.mass.get_track_length()
+        """Milliseconds, 0 when the length is unknown."""
+        return int(max(self.tracker.duration, 0) * 1000)
 
     def get_track_position(self) -> int:
-        """
-        get current position in milliseconds
-        """
-        return self.mass.get_track_position()
+        return int(max(self.tracker.current_timestamp, 0) * 1000)
 
-    def set_track_position(self, milliseconds: int) -> None:
-        """Seek to an absolute position in milliseconds.
-
-        Args:
-            milliseconds: Target position in milliseconds from the start of
-                the track.
-        """
-        self.mass.set_track_position(milliseconds)
-
-    def seek_forward(self, seconds: float) -> None:
-        """Seek forward by a relative number of seconds.
-
-        Delegates to :meth:`MAssBaseService.seek_forward`.
-
-        Args:
-            seconds: Number of seconds to seek forward.
-        """
-        self.mass.seek_forward(seconds)
-
-    def seek_backward(self, seconds: float) -> None:
-        """Seek backward by a relative number of seconds.
-
-        Delegates to :meth:`MAssBaseService.seek_backward`.
-
-        Args:
-            seconds: Number of seconds to seek backward.
-        """
-        self.mass.seek_backward(seconds)
+    def set_track_position(self, milliseconds):
+        seconds = int(milliseconds / 1000)
+        self.api.player_command_seek(self.player_id, seconds)
+        self.tracker.seek(seconds)
 
 
 def load_service(base_config, bus):

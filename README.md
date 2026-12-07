@@ -21,75 +21,16 @@ on the legacy OCP/`ovos-audio` stack.
 ## Install
 
 ```bash
-pip install ovos-media-plugin-mass
+uv pip install ovos-media-plugin-mass
 ```
 
 ## Configuration
 
-The easiest way is the bundled `ovos-mass-autoconfigure` command, which scans your
-server and writes both the legacy and `ovos-media` player entries into
-`mycroft.conf`:
-
 ```bash
-$ ovos-mass-autoconfigure
-This script will auto configure Music Assistant devices under your mycroft.conf
-Make sure your Music Assistant server is accessible from this device
-Please enter your Music Assistant server url: http://192.168.1.100:8095
-
-Scanning...
-    - Found player: HomeLabRenderer - dlna:uuid:4b778a71-0499-485a-a5a4-88140603fba9
-
-mycroft.conf updated!
+ovos-mass-autoconfigure        # scans the server and writes mycroft.conf
 ```
 
-When more than one player is found, it lists them and prompts for the
-default (the only player written to the legacy `Audio` backends and marked
-`active: true` on the `ovos-media` side — every other discovered player is
-written with `active: false`):
-
-```bash
-$ ovos-mass-autoconfigure
-This script will auto configure Music Assistant devices under your mycroft.conf
-Make sure your Music Assistant server is accessible from this device
-Please enter your Music Assistant server url: http://192.168.1.100:8095
-
-Scanning...
-    - Found player: HomeLabRenderer - dlna:uuid:4b778a71-0499-485a-a5a4-88140603fba9
-    - Found player: KitchenSpeaker - dlna:uuid:9a11a2f0-0a3b-4e3d-9a0e-2a5b6c7d8e9f
-0 - HomeLabRenderer:dlna:uuid:4b778a71-0499-485a-a5a4-88140603fba9
-1 - KitchenSpeaker:dlna:uuid:9a11a2f0-0a3b-4e3d-9a0e-2a5b6c7d8e9f
-select default mass device: 0
-
-mycroft.conf updated!
-```
-
-Run non-interactively (CI, provisioning scripts) with `--url` and
-`--default`/`--player` (index or `player_id`); without them, and with
-multiple players found on a non-tty stdin, the script exits with an error
-instead of hanging on `input()`:
-
-```bash
-$ ovos-mass-autoconfigure --url http://192.168.1.100:8095 --default 0
-```
-
-It emits configuration for both stacks:
-
-```jsonc
-// Legacy Audio Service:
-{"backends": {"mass-HomeLabRenderer:dlna": {
-    "active": true, "type": "ovos_mass", "player_type": "dlna",
-    "identifier": "uuid:4b778a71-0499-485a-a5a4-88140603fba9",
-    "url": "http://192.168.1.100:8095"}}}
-
-// ovos-media Service:
-{"audio_players": {"mass-HomeLabRenderer:dlna": {
-    "active": true, "module": "ovos-media-audio-plugin-mass", "player_type": "dlna",
-    "aliases": ["HomeLabRenderer", "Home Lab Renderer"],
-    "identifier": "uuid:4b778a71-0499-485a-a5a4-88140603fba9",
-    "url": "http://192.168.1.100:8095"}}}
-```
-
-See [docs/configuration.md](docs/configuration.md) for the field reference.
+See [docs/configuration.md](docs/configuration.md) for the keys.
 
 ## Related projects
 
@@ -100,21 +41,21 @@ See [docs/configuration.md](docs/configuration.md) for the field reference.
 
 ## Docs
 
-- [docs/index.md](docs/index.md): overview and how the two stacks fit together
-- [docs/architecture.md](docs/architecture.md): backends, uri resolution, playback flow
-- [docs/configuration.md](docs/configuration.md): configuration reference
-- [docs/faq.md](docs/faq.md): troubleshooting
+- [docs/index.md](docs/index.md): overview
+- [docs/architecture.md](docs/architecture.md): classes and playback flow
+- [docs/events.md](docs/events.md): which event is reported when
+- [docs/configuration.md](docs/configuration.md): configuration keys
+- [docs/limits.md](docs/limits.md): known limits
+- [docs/faq.md](docs/faq.md): questions
 
 ## Tests
 
 ```bash
-pip install -e .[test]
-pytest test/                  # unit + end2end (ovoscope), network-free
+uv pip install -e .[test]
+pytest test/
 ```
 
-The end-to-end tests ([test/end2end/](test/end2end/)) drive both backends through
-a real `ovos-audio` `AudioService` on a `FakeBus` via `ovoscope`, with the Music
-Assistant HTTP client mocked.
+The tests use a fake Music Assistant client. No server is necessary.
 
 ## License
 
