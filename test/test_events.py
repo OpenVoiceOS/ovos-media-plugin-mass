@@ -383,6 +383,58 @@ class TestNoReportUnderLock(EventTest):
         self.assertTrue(self.rec.wait(2), self.rec.events)
         self.assertEqual(self.rec.events, [(PlaybackEvent.STOPPED, A), (START, B)])
 
+    def _open_b_from_error(self, event, **data):
+        self.rec(event, **data)
+        if event is ERROR and data.get("uri") == A:
+            self.fake.lost = False
+            self.backend.load_track(B)
+            self.backend.play()
+
+    def test_next_play_from_the_error_of_a_failed_play_media(self):
+        self.backend.bind_event_reporter(self._open_b_from_error)
+        self.fake.fail_play = RuntimeError("player_queues/play_media failed")
+        self.backend.load_track(A)
+        host = threading.Thread(target=self.backend.play, daemon=True)
+        host.start()
+        host.join(3)
+        self.assertFalse(host.is_alive(), "play() waits for ever")
+        self.assertTrue(self.rec.wait(2), self.rec.events)
+        self.assertEqual(self.rec.events, [(ERROR, A), (START, B)])
+
+    def test_next_play_from_the_error_of_a_lost_server(self):
+        self.backend.bind_event_reporter(self._open_b_from_error)
+        self.start(A)
+        first_watcher = self.backend._watcher
+        self.fake.lost = True
+        first_watcher.join(3)
+        self.assertFalse(first_watcher.is_alive(), "the watcher of A waits for ever")
+        self.assertTrue(self.rec.wait(3), self.rec.events)
+        self.assertEqual(self.rec.events, [(START, A), (ERROR, A), (START, B)])
+
+    def test_late_stop_command_does_not_end_the_next_play(self):
+        """The stop of A is in flight when the host opens B. The fake
+        applies each command in the order it receives it, as a server does:
+        the stop is applied when it arrives, its answer is held, and the
+        play_media of B comes after it, so B plays."""
+        self.start(A)
+        gate = threading.Event()
+        self.gates = [gate]
+        self.fake.stop_steps = [(True, gate)]
+        stopper = threading.Thread(target=self.backend.stop, daemon=True)
+        stopper.start()
+        while ("stop",) not in self.fake.calls:
+            stopper.join(0.005)
+        self.backend.load_track(B)
+        self.backend.play()
+        second_watcher = self.backend._watcher
+        gate.set()
+        stopper.join(3)
+        self.assertFalse(stopper.is_alive())
+        self.assertTrue(self.rec.wait(2), self.rec.events)
+        self.assertEqual(self.rec.events, [(START, A), (START, B)])
+        self.assertTrue(self.backend._live)
+        self.assertTrue(second_watcher.is_alive())
+
     def test_blocked_reporter_does_not_block_stop(self):
         release = threading.Event()
 
