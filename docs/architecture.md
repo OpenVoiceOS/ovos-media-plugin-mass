@@ -19,7 +19,7 @@ configuration.
 1. `load_track(uri)` reads the metadata with `api.track_info(uri)` and keeps
    the uri. It does not start the audio.
 2. `play()` gives the play a number and sends `api.play_media(queue_id, uri)`.
-   It reports no event. When `play_media` returned, `play()` starts the
+   It reports `ERROR` only when `play_media` raises. When `play_media` returned, `play()` starts the
    watcher thread of this play.
 3. The watcher polls `api.get_player_state(identifier)` each
    `player_ping_interval` seconds. It is the only part that reports events.
@@ -59,8 +59,14 @@ player is available. `force_enable_http` and `force_enable_spotify` add
 ## Legacy backend
 
 `MAssAudioService` is a v1 `AudioBackend`. `play()` sends `play_media` and
-calls the track start callback at once. `stop()` sends the stop command and
-calls the callback with `None`. It does not watch the player.
+calls the track start callback at once. A poll thread per play reads the
+player state. When the track ends, the thread calls the callback with
+`None` one time. The track ends when a poll after the first `playing`
+shows a state that is not `playing` or `paused`, or when a poll shows
+`playing` and the local clock reached the known duration. `stop()` sends the
+stop command, ends the poll thread and calls the callback with `None`. A
+new `play()` ends the poll thread with no callback. `shutdown()` calls
+`stop()`, so each ended or stopped play gets one `None`.
 
 ---
 [Home](index.md) · [Events →](events.md)

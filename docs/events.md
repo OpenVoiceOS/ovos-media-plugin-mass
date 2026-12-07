@@ -1,7 +1,8 @@
 # Events
 
-The watcher thread of the current play reports each event. The verbs
-`play()`, `pause()`, `resume()` and `stop()` report nothing.
+The watcher thread of the current play reports each event, with one
+exception: `play()` reports `ERROR` when `play_media` raises. The verbs
+`pause()`, `resume()` and `stop()` report nothing.
 
 | Event | When | `uri` |
 |---|---|---|
@@ -33,9 +34,20 @@ The watcher keeps two tests for the end:
 
 ## Pause commands
 
-Music Assistant has one `play_pause` command that toggles. `pause()` sends
-it only when the last poll showed `playing`, and `resume()` sends `play` only
-when the last poll showed `paused`.
+Music Assistant has one `play_pause` command that toggles. The plugin
+keeps the state that it thinks the player has. Its own verbs and the
+changes from outside that a poll sees set this state.
+
+- `pause()` sends `play_pause` only when the start is confirmed and the
+  state is `playing`. It then pauses the local clock at once.
+- `resume()` sends `play` only when the state is `paused`.
+
+After an own command, the watcher ignores the polls until one shows the
+state that the command asked for. A poll that the server answers before it
+applies the command therefore reports nothing. A pause and a resume inside
+one poll interval report no event, and the player plays at the end.
+
+The end by duration applies only to a poll that shows `playing`.
 
 ---
 [← Architecture](architecture.md) · [Home](index.md) · [Limits →](limits.md)

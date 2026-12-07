@@ -27,9 +27,9 @@ this behaviour.
 
 ## Position
 
-The position comes from a local clock, not from the server. A pause or a
-seek from the Music Assistant application moves the clock only when a poll
-sees the pause.
+The position comes from a local clock, not from the server. A seek from
+the Music Assistant application never moves the clock. A pause from the
+Music Assistant application stops the clock when a poll sees the pause.
 
 ---
 [← Events](events.md) · [Home](index.md)
