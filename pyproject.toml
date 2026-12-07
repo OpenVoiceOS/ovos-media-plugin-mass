@@ -19,16 +19,14 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
 ]
 dependencies = [
-    "ovos-plugin-manager>=2.1.0,<3.0.0",
+    "ovos-plugin-manager>=3.2.4a1,<4.0.0",
     "ovos-config>=0.0.12,<3.0.0",
     "py-music-assistant>=0.1.0a3",
 ]
 
 [project.optional-dependencies]
-# ovoscope[audio] for the legacy AudioServiceHarness, [media] for OCPPlayerHarness
-# (the OCP-player e2e). CI installs ovoscope from git until the new alpha publishes
-# to PyPI.
-test = ["pytest", "pytest-cov", "ovoscope[audio,media]>=0.20.0a1"]
+# ovoscope[media] has the MediaBackend conformance harness
+test = ["pytest", "pytest-cov", "ovoscope[audio,media]>=1.16.2a1"]
 
 [project.urls]
 Homepage = "https://github.com/OpenVoiceOS/ovos-media-plugin-mass"

@@ -20,13 +20,20 @@ the configured `identifier`. Check that the server is running and that `url` and
 
 ## How is track position tracked?
 
-Via a local soft-clock (`PlaybackTimestampTracker`) that accumulates elapsed time,
-since this HTTP API does not push live position. Position is therefore an estimate.
+A local clock (`PlaybackTimestampTracker`) counts the time from the
+confirmed start, because the HTTP API gives no position.
+
+## Why does `TRACK_START` come some seconds after `play()`?
+
+The plugin reports the start when a poll of the player state shows
+`playing`. The poll interval is `player_ping_interval` (5 seconds by
+default). See [events.md](events.md).
 
 ## Can it skip tracks?
 
-Yes. `next_track()` / `previous_track()` (and the legacy `next()` / `previous()`)
-issue Music Assistant queue commands.
+On `ovos-media`, no: `ovos-media` owns the playlist and loads each track.
+The legacy backend sends `next()` and `previous()` to the Music Assistant
+queue.
 
 ## How do I configure multiple players?
 
