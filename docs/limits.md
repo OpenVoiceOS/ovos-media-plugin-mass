@@ -5,13 +5,13 @@
 No Music Assistant server runs in the tests or in CI. Each test uses a fake
 of `SimpleHTTPMusicAssistantClient` (`test/fake_mass.py`). After
 `play_media`, the state of the fake changes to `playing` only on a later
-poll. Nobody ran the plugin against a real server.
+poll. The events are not verified against a real server.
 
 The conformance test has no strict xfail.
 
 ## The start is not tied to the track
 
-`ISSUE-start-not-tied-to-track`. The client gives the player state and the
+Issue [#14](https://github.com/OpenVoiceOS/ovos-media-plugin-mass/issues/14). The client gives the player state and the
 name of the current track, but no uri of the item that plays. The watcher
 therefore accepts the first `playing` state after `play_media` returned as
 the start of the asked track.

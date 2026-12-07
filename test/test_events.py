@@ -80,7 +80,7 @@ class TestStart(EventTest):
         self.assertEqual(self.rec.events, [(ERROR, A)])
 
     def test_switch_while_old_track_plays(self):
-        """The known limit ISSUE-start-not-tied-to-track: when the player
+        """The known limit of issue #14: when the player
         still plays the old track, the first poll after play_media shows
         "playing", so TRACK_START names the asked uri while the old track
         is audible."""
